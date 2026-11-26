@@ -380,22 +380,47 @@ void GetTimeStampStringUTC(DWORD timeStamp, char* outBuffer, size_t bufSize) {
 const char* GetApiCategory(const char* apiName) {
     if (!apiName) return NULL;
 
-    /* INJECTION */
+    /* INJECTION
+       VirtualProtect(Ex) eklendi: bir paketleyici RWX yerine önce RW ayırıp
+       çalışma anında VirtualProtect ile RX'e çevirebilir (static W^X bypass).
+       Bu API'nin varlığı, aşağıdaki RW+yüksek-entropi bölüm kontrolüyle
+       birlikte kullanılıyor (bkz. HasSuspiciousImport). Process hollowing
+       zincirinin diğer klasik parçaları da eklendi. */
     if (strcmp(apiName, "VirtualAlloc") == 0 ||
         strcmp(apiName, "VirtualAllocEx") == 0 ||
+        strcmp(apiName, "VirtualProtect") == 0 ||
+        strcmp(apiName, "VirtualProtectEx") == 0 ||
         strcmp(apiName, "WriteProcessMemory") == 0 ||
         strcmp(apiName, "CreateRemoteThread") == 0 ||
         strcmp(apiName, "CreateRemoteThreadEx") == 0 ||
         strcmp(apiName, "NtUnmapViewOfSection") == 0 ||
-        strcmp(apiName, "ZwUnmapViewOfSection") == 0) {
+        strcmp(apiName, "ZwUnmapViewOfSection") == 0 ||
+        strcmp(apiName, "NtMapViewOfSection") == 0 ||
+        strcmp(apiName, "ZwMapViewOfSection") == 0 ||
+        strcmp(apiName, "NtWriteVirtualMemory") == 0 ||
+        strcmp(apiName, "ZwWriteVirtualMemory") == 0 ||
+        strcmp(apiName, "NtAllocateVirtualMemory") == 0 ||
+        strcmp(apiName, "ZwAllocateVirtualMemory") == 0 ||
+        strcmp(apiName, "QueueUserAPC") == 0 ||
+        strcmp(apiName, "SetThreadContext") == 0 ||
+        strcmp(apiName, "ResumeThread") == 0) {
         return "INJECTION";
     }
 
-    /* ANTI_DEBUG */
+    /* ANTI_DEBUG
+       Yalnızca spesifik/düşük-FP imzalar eklendi; GetTickCount/FindWindow gibi
+       çok yaygın ve zararsız API'ler bilinçli olarak dışarıda bırakıldı
+       (gürültü/FP artırırlar). */
     if (strcmp(apiName, "IsDebuggerPresent") == 0 ||
         strcmp(apiName, "CheckRemoteDebuggerPresent") == 0 ||
         strcmp(apiName, "NtQueryInformationProcess") == 0 ||
-        strcmp(apiName, "ZwQueryInformationProcess") == 0) {
+        strcmp(apiName, "ZwQueryInformationProcess") == 0 ||
+        strcmp(apiName, "NtSetInformationThread") == 0 ||
+        strcmp(apiName, "ZwSetInformationThread") == 0 ||
+        strcmp(apiName, "NtQuerySystemInformation") == 0 ||
+        strcmp(apiName, "ZwQuerySystemInformation") == 0 ||
+        strcmp(apiName, "OutputDebugStringA") == 0 ||
+        strcmp(apiName, "OutputDebugStringW") == 0) {
         return "ANTI_DEBUG";
     }
 
@@ -408,12 +433,20 @@ const char* GetApiCategory(const char* apiName) {
         return "DYN_RESOLVE";
     }
 
-    /* PERSISTENCE */
+    /* PERSISTENCE
+       "SchtasksW"/"SchtasksA" kaldırıldı: bunlar gerçek Windows API adları
+       değil (schtasks işlevselliği ya schtasks.exe çalıştırılarak ya da
+       ITaskService COM arayüzüyle yapılır, doğrudan bir import değildir) —
+       bu iki satır daha önce hiçbir zaman eşleşmiyordu, ölü kod. Yerine
+       gerçekten kullanılan registry/servis API'leri eklendi. */
     if (strstr(apiName, "RegSetValueEx") != NULL ||
+        strstr(apiName, "RegCreateKeyEx") != NULL ||
         strcmp(apiName, "CreateServiceA") == 0 ||
         strcmp(apiName, "CreateServiceW") == 0 ||
-        strcmp(apiName, "SchtasksW") == 0 ||
-        strcmp(apiName, "SchtasksA") == 0) {
+        strcmp(apiName, "OpenSCManagerA") == 0 ||
+        strcmp(apiName, "OpenSCManagerW") == 0 ||
+        strcmp(apiName, "StartServiceA") == 0 ||
+        strcmp(apiName, "StartServiceW") == 0) {
         return "PERSISTENCE";
     }
 
@@ -424,7 +457,13 @@ const char* GetApiCategory(const char* apiName) {
         strcmp(apiName, "InternetConnectW") == 0 ||
         strcmp(apiName, "HttpSendRequestA") == 0 ||
         strcmp(apiName, "HttpSendRequestW") == 0 ||
+        strcmp(apiName, "WinHttpOpen") == 0 ||
+        strcmp(apiName, "WinHttpConnect") == 0 ||
+        strcmp(apiName, "WinHttpSendRequest") == 0 ||
+        strcmp(apiName, "URLDownloadToFileA") == 0 ||
+        strcmp(apiName, "URLDownloadToFileW") == 0 ||
         strcmp(apiName, "WSAStartup") == 0 ||
+        strcmp(apiName, "socket") == 0 ||
         strcmp(apiName, "connect") == 0 ||
         strcmp(apiName, "send") == 0 ||
         strcmp(apiName, "recv") == 0) {
@@ -434,11 +473,88 @@ const char* GetApiCategory(const char* apiName) {
     /* CRYPTO */
     if (strcmp(apiName, "CryptEncrypt") == 0 ||
         strcmp(apiName, "CryptDecrypt") == 0 ||
-        strcmp(apiName, "CryptGenKey") == 0) {
+        strcmp(apiName, "CryptGenKey") == 0 ||
+        strcmp(apiName, "CryptAcquireContextA") == 0 ||
+        strcmp(apiName, "CryptAcquireContextW") == 0 ||
+        strcmp(apiName, "CryptCreateHash") == 0 ||
+        strcmp(apiName, "CryptHashData") == 0 ||
+        strcmp(apiName, "BCryptEncrypt") == 0 ||
+        strcmp(apiName, "BCryptDecrypt") == 0 ||
+        strcmp(apiName, "BCryptGenRandom") == 0) {
         return "CRYPTO";
     }
 
     return NULL;
+}
+
+/* ========================================================================= */
+/* TARGETED IMPORT LOOKUP (for cross-referencing imports with section data)  */
+/* ========================================================================= */
+
+/*
+ * Import tablosunu, belirli bir fonksiyon adı kümesinde arama yapmak için
+ * tarar. Asıl amacı: VirtualProtect/VirtualProtectEx gibi "runtime'da
+ * bellek korumasını değiştiren" API'lerin var olup olmadığını, ana import
+ * listesi henüz çıkarılmadan (bölüm tablosu yazdırılmadan) ÖNCE öğrenmek —
+ * böylece bölüm döngüsünde "RW + yüksek entropi + bu API mevcut" kombinasyonunu
+ * (static W^X bypass şüphesi) değerlendirebiliyoruz.
+ */
+BOOL HasSuspiciousImport(const BYTE* fileBase, DWORD fileSize,
+                          PIMAGE_SECTION_HEADER pSectionHeaders, WORD numberOfSections,
+                          BOOL is64Bit, IMAGE_DATA_DIRECTORY importDir,
+                          const char** targetNames, size_t targetCount) {
+    if (importDir.VirtualAddress == 0) return FALSE;
+
+    DWORD impOff = RvaToOffset(importDir.VirtualAddress, pSectionHeaders, numberOfSections, fileSize);
+    if (impOff == (DWORD)-1 || impOff >= fileSize) return FALSE;
+
+    PIMAGE_IMPORT_DESCRIPTOR pImp = (PIMAGE_IMPORT_DESCRIPTOR)(fileBase + impOff);
+    while (INBOUNDS_SPAN(pImp, sizeof(IMAGE_IMPORT_DESCRIPTOR), fileBase, fileSize)) {
+        if (pImp->Characteristics == 0 && pImp->FirstThunk == 0) break;
+
+        DWORD thunkRva = pImp->OriginalFirstThunk ? pImp->OriginalFirstThunk : pImp->FirstThunk;
+        DWORD thunkOff = RvaToOffset(thunkRva, pSectionHeaders, numberOfSections, fileSize);
+
+        if (thunkOff != (DWORD)-1 && thunkOff < fileSize) {
+            if (is64Bit) {
+                PIMAGE_THUNK_DATA64 pTh = (PIMAGE_THUNK_DATA64)(fileBase + thunkOff);
+                while (INBOUNDS_SPAN(pTh, sizeof(IMAGE_THUNK_DATA64), fileBase, fileSize) && pTh->u1.AddressOfData != 0) {
+                    if (!(pTh->u1.Ordinal & IMAGE_ORDINAL_FLAG64)) {
+                        DWORD fnRva = (DWORD)(pTh->u1.AddressOfData & 0xFFFFFFFF);
+                        DWORD fnOff = RvaToOffset(fnRva, pSectionHeaders, numberOfSections, fileSize);
+                        if (fnOff != (DWORD)-1 && fnOff + sizeof(WORD) < fileSize) {
+                            char fnName[260] = { 0 };
+                            if (ReadSafeString(fileBase, fileSize, fnOff + sizeof(WORD), fnName, sizeof(fnName))) {
+                                for (size_t k = 0; k < targetCount; k++) {
+                                    if (strcmp(fnName, targetNames[k]) == 0) return TRUE;
+                                }
+                            }
+                        }
+                    }
+                    pTh++;
+                }
+            } else {
+                PIMAGE_THUNK_DATA32 pTh = (PIMAGE_THUNK_DATA32)(fileBase + thunkOff);
+                while (INBOUNDS_SPAN(pTh, sizeof(IMAGE_THUNK_DATA32), fileBase, fileSize) && pTh->u1.AddressOfData != 0) {
+                    if (!(pTh->u1.Ordinal & IMAGE_ORDINAL_FLAG32)) {
+                        DWORD fnRva = pTh->u1.AddressOfData;
+                        DWORD fnOff = RvaToOffset(fnRva, pSectionHeaders, numberOfSections, fileSize);
+                        if (fnOff != (DWORD)-1 && fnOff + sizeof(WORD) < fileSize) {
+                            char fnName[260] = { 0 };
+                            if (ReadSafeString(fileBase, fileSize, fnOff + sizeof(WORD), fnName, sizeof(fnName))) {
+                                for (size_t k = 0; k < targetCount; k++) {
+                                    if (strcmp(fnName, targetNames[k]) == 0) return TRUE;
+                                }
+                            }
+                        }
+                    }
+                    pTh++;
+                }
+            }
+        }
+        pImp++;
+    }
+    return FALSE;
 }
 
 /* ========================================================================= */
@@ -672,6 +788,14 @@ int wmain(int argc, wchar_t* argv[]) {
     BOOL hasDep  = (dllCharacteristics & IMAGE_DLLCHARACTERISTICS_NX_COMPAT) != 0;
     BOOL hasCfg  = (dllCharacteristics & IMAGE_DLLCHARACTERISTICS_GUARD_CF) != 0;
 
+    /* Static W^X bypass ön-taraması: VirtualProtect(Ex) importu var mı?
+       Bölüm tablosu işlenirken (RW + yüksek entropi kombinasyonu için)
+       kullanılacak. */
+    static const char* WX_BYPASS_APIS[] = { "VirtualProtect", "VirtualProtectEx" };
+    BOOL hasVirtualProtectImport = HasSuspiciousImport(
+        (const BYTE*)fileBase, fileSize, pSectionHeaders, numberOfSections,
+        is64Bit, importDir, WX_BYPASS_APIS, 2);
+
     /* Entry Point Section */
     char epSectionName[16] = "UNKNOWN";
     for (WORD i = 0; i < numberOfSections; i++) {
@@ -817,6 +941,27 @@ int wmain(int argc, wchar_t* argv[]) {
     char timeStr[64];
     GetTimeStampStringUTC(pFileHeader->TimeDateStamp, timeStr, sizeof(timeStr));
 
+    /* Compile timestamp forensic check.
+       PE TimeDateStamp alanı saldırgan tarafından serbestçe set edilebilir;
+       0'lanmış (reproducible build ya da bilinçli gizleme), gelecekteki bir
+       tarih (bozuk/sahte derleyici saati — gerçek dünyada görülen bir
+       evasion/anti-analysis taktiği) ya da PE formatının var olmadığı bir
+       tarihten (1 Ocak 1993 öncesi, epoch 725846400) önceki bir değer,
+       üçü de analist için anlamlı bir bayrak. Önceden hiç kontrol
+       edilmiyordu. */
+    const char* timestampAnomaly = NULL;
+    {
+        time_t nowTime = time(NULL);
+        DWORD ts = pFileHeader->TimeDateStamp;
+        if (ts == 0) {
+            timestampAnomaly = "zero";
+        } else if ((time_t)ts > nowTime) {
+            timestampAnomaly = "future";
+        } else if ((time_t)ts < (time_t)725846400) {
+            timestampAnomaly = "implausible_old";
+        }
+    }
+
     /* Console banner */
     printf("=======================================================\n");
     printf("  PELens — PE Static Analysis Tool\n");
@@ -826,6 +971,15 @@ int wmain(int argc, wchar_t* argv[]) {
     printf("[+] SHA-256                         : %s\n", sha256Hex);
     printf("[+] Architecture                    : %s (%s)\n", archStr, peTypeStr);
     printf("[+] Compile Timestamp               : %s\n", timeStr);
+    if (timestampAnomaly) {
+        if (strcmp(timestampAnomaly, "zero") == 0) {
+            printf("    [!] WARNING: Compile timestamp is zero (stripped or reproducible build).\n");
+        } else if (strcmp(timestampAnomaly, "future") == 0) {
+            printf("    [!] WARNING: Compile timestamp is in the future — likely forged.\n");
+        } else {
+            printf("    [!] WARNING: Compile timestamp predates the PE format (pre-1993) — corrupt or forged.\n");
+        }
+    }
     printf("[+] Total Sections                  : %u\n", numberOfSections);
     printf("[+] File Size                       : %lu bytes\n", fileSize);
     printf("[+] Entry Point RVA                 : 0x%08lX (%s)\n", entryPointRva, epSectionName);
@@ -854,6 +1008,11 @@ int wmain(int argc, wchar_t* argv[]) {
         fprintf(jsonFile, "  \"arch\": \"%s\",\n", archStr);
         fprintf(jsonFile, "  \"pe_type\": \"%s\",\n", peTypeStr);
         fprintf(jsonFile, "  \"compile_date\": \"%s\",\n", timeStr);
+        if (timestampAnomaly) {
+            fprintf(jsonFile, "  \"timestamp_anomaly\": \"%s\",\n", timestampAnomaly);
+        } else {
+            fprintf(jsonFile, "  \"timestamp_anomaly\": null,\n");
+        }
         fprintf(jsonFile, "  \"entry_point_rva\": %lu,\n", entryPointRva);
         fprintf(jsonFile, "  \"entry_point_section\": \"%s\",\n", epSectionName);
         fprintf(jsonFile, "  \"overlay_bytes\": %lu,\n", overlayBytes);
@@ -898,14 +1057,43 @@ int wmain(int argc, wchar_t* argv[]) {
         BOOL isBss     = (_stricmp(sectionName, ".bss") == 0);
         BOOL isPacked  = (entropy > 7.1 || (rawSize == 0 && virtualSize > 0 && !isBss));
 
-        char flagsStr[32] = "OK";
+        /* Static W^X bypass şüphesi: PE header'da bölüm RWX olarak
+           işaretlenmemiş (yani RW ya da sadece W), ama yüksek entropili
+           VE binary VirtualProtect/VirtualProtectEx import ediyor. Bu,
+           naif "RWX var mı" kontrolünü atlatan ama çok bilinen bir
+           paketleyici/evasion deseni: önce RW ayır, veriyi yaz, sonra
+           VirtualProtect ile çalışma anında RX'e çevir. Statik bir
+           araç bunu yalnızca import listesiyle çapraz referans
+           vererek yakalayabilir. */
+        BOOL isRwEvasionSuspect = (!isExecute && isWrite && entropy > 7.1 && hasVirtualProtectImport);
+
+        /* .rsrc bölümlerinde yüksek entropi çoğunlukla sıkıştırılmış ikon/
+           manifest kaynaklı zararsız bir durumdur (README'de de belgeli bir
+           FP kaynağı). Tespiti kaldırmıyoruz ama düşük güven etiketi
+           ekleyerek aşağı akışta (ai_analyzer.py) daha az ağırlıklı
+           değerlendirilmesini sağlıyoruz. */
+        BOOL isLowConfidenceResourcePacking = (isPacked && _stricmp(sectionName, ".rsrc") == 0);
+
+        char flagsStr[48] = "OK";
         if (isRWX && isPacked) strcpy(flagsStr, "[!] RWX & SUSP");
         else if (isRWX) strcpy(flagsStr, "[!] RWX DETECTED");
         else if (isPacked) strcpy(flagsStr, "[!] SUSP ENTROPY");
+        if (isRwEvasionSuspect) strcat(flagsStr, " [!] RW+VP");
 
         printf("| %-8s | %-10lu | %-10lu | %-8.4f | %s%s%s    | %-16s |\n",
             sectionName, virtualSize, rawSize, entropy,
             isRead ? "R" : "-", isWrite ? "W" : "-", isExecute ? "X" : "-", flagsStr);
+
+        if (isRwEvasionSuspect) {
+            printf("    [!] WARNING: Section '%s' is RW (not X) with high entropy, and the binary\n"
+                   "        imports VirtualProtect/VirtualProtectEx — possible runtime W^X bypass\n"
+                   "        (common packer/evasion technique that a naive RWX-only check misses).\n",
+                   sectionName);
+        }
+        if (isLowConfidenceResourcePacking) {
+            printf("    [i] NOTE: High entropy in '.rsrc' is often a compressed icon/manifest, not\n"
+                   "        packing. Treat as low-confidence unless corroborated by other findings.\n");
+        }
 
         if (jsonFile) {
             char escSecName[64];
@@ -917,7 +1105,9 @@ int wmain(int argc, wchar_t* argv[]) {
             fprintf(jsonFile, "      \"entropy\": %.4f,\n", entropy);
             fprintf(jsonFile, "      \"permissions\": \"%s%s%s\",\n", isRead ? "R" : "-", isWrite ? "W" : "-", isExecute ? "X" : "-");
             fprintf(jsonFile, "      \"is_rwx\": %s,\n", isRWX ? "true" : "false");
-            fprintf(jsonFile, "      \"is_packed_suspicion\": %s\n", isPacked ? "true" : "false");
+            fprintf(jsonFile, "      \"is_packed_suspicion\": %s,\n", isPacked ? "true" : "false");
+            fprintf(jsonFile, "      \"runtime_wx_bypass_suspicion\": %s,\n", isRwEvasionSuspect ? "true" : "false");
+            fprintf(jsonFile, "      \"packed_low_confidence_resource\": %s\n", isLowConfidenceResourcePacking ? "true" : "false");
             fprintf(jsonFile, "    }%s\n", (i == numberOfSections - 1) ? "" : ",");
         }
     }

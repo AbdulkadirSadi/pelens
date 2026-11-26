@@ -125,22 +125,52 @@ def evaluate_deterministic_rules(data: dict, anomalous_findings: list) -> list[s
     rwx_sections = []
     suspicious_entropy = []
 
+    wx_bypass_sections = []
+
     for s in sections:
         name = s.get("name", "UNKNOWN")
         perms = s.get("permissions", "")
         entropy = s.get("entropy", 0.0)
         is_rwx = s.get("is_rwx", False)
         is_packed = s.get("is_packed_suspicion", False)
+        is_wx_bypass = s.get("runtime_wx_bypass_suspicion", False)
+        is_low_conf_resource = s.get("packed_low_confidence_resource", False)
 
         if is_rwx or ("W" in perms and "X" in perms):
             rwx_sections.append(f"Section `{name}` is both Writable and Executable (RWX).")
-        if is_packed or entropy > 7.1:
-            suspicious_entropy.append(f"Section `{name}` has high entropy ({entropy:.4f}) or packed heuristic alert.")
 
+        if is_packed or entropy > 7.1:
+            if is_low_conf_resource:
+                suspicious_entropy.append(
+                    f"Section `{name}` has high entropy ({entropy:.4f}) — LOW CONFIDENCE: "
+                    f"'.rsrc' sections frequently show this from compressed icons/manifests, "
+                    f"not packing. Treat as supporting evidence only, not a standalone finding."
+                )
+            else:
+                suspicious_entropy.append(f"Section `{name}` has high entropy ({entropy:.4f}) or packed heuristic alert.")
+
+        if is_wx_bypass:
+            wx_bypass_sections.append(
+                f"Section `{name}` is writable (not executable) with high entropy, AND the binary "
+                f"imports VirtualProtect/VirtualProtectEx — HIGH CONFIDENCE indicator of a runtime "
+                f"W^X bypass (allocate RW, write payload, flip to RX at runtime). This specifically "
+                f"evades naive 'is any section RWX in the header' checks."
+            )
+
+    if wx_bypass_sections:
+        findings.extend(wx_bypass_sections)
     if rwx_sections:
         findings.extend(rwx_sections)
     if suspicious_entropy:
         findings.extend(suspicious_entropy)
+
+    timestamp_anomaly = data.get("timestamp_anomaly")
+    if timestamp_anomaly == "zero":
+        findings.append("Compile timestamp is zero — stripped, reproducible build, or deliberately hidden.")
+    elif timestamp_anomaly == "future":
+        findings.append("Compile timestamp is in the future relative to analysis time — almost certainly forged.")
+    elif timestamp_anomaly == "implausible_old":
+        findings.append("Compile timestamp predates the PE format itself (pre-1993) — corrupt or forged header field.")
 
     ep_section = data.get("entry_point_section", "")
     if ep_section and ep_section not in [".text", "NONE", "UNKNOWN"]:
@@ -199,7 +229,9 @@ def build_prompt_summary(data: dict) -> str:
     lines.append(f"- **SHA-256**: {sha256}")
     lines.append(f"- **File Size**: {file_size:,} bytes")
     lines.append(f"- **Architecture / Subsystem**: {arch} ({pe_type})")
-    lines.append(f"- **Compile Date (UTC)**: {compile_date}")
+    timestamp_anomaly = data.get("timestamp_anomaly")
+    ts_note = f" [ANOMALY: {timestamp_anomaly}]" if timestamp_anomaly else ""
+    lines.append(f"- **Compile Date (UTC)**: {compile_date}{ts_note}")
     lines.append(f"- **Entry Point**: RVA {ep_rva} (Section: {ep_sec})")
     lines.append(f"- **Imphash**: {imphash}")
     lines.append(f"- **Overlay Size**: {overlay:,} bytes")
@@ -214,7 +246,9 @@ def build_prompt_summary(data: dict) -> str:
         if s.get("is_rwx"):
             flags.append("RWX")
         if s.get("is_packed_suspicion"):
-            flags.append("SUSPICIOUS_ENTROPY")
+            flags.append("SUSPICIOUS_ENTROPY (low-confidence)" if s.get("packed_low_confidence_resource") else "SUSPICIOUS_ENTROPY")
+        if s.get("runtime_wx_bypass_suspicion"):
+            flags.append("RUNTIME_WX_BYPASS_SUSPECT")
         flag_str = ", ".join(flags) if flags else "OK"
         lines.append(f"| {s.get('name')} | {s.get('virtual_size', 0)} | {s.get('raw_size', 0)} | {s.get('entropy', 0.0):.4f} | {s.get('permissions', '---')} | {flag_str} |")
 
