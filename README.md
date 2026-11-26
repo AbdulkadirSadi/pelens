@@ -15,22 +15,27 @@ The second component, `ai_analyzer.py`, takes that extracted data and sends it t
 **From the file itself:**
 - SHA-256 hash and imphash (for cross-referencing with VirusTotal, MalwareBazaar, or internal databases)
 - Whether it's a 32-bit or 64-bit binary
-- Compile timestamp (UTC)
+- Compile timestamp (UTC) with forensic anomaly detection:
+  - `zero` — timestamp stripped or reproducible build
+  - `future` — almost certainly forged (a real evasion/anti-analysis tactic)
+  - `implausible_old` — predates the PE format (pre-1993), corrupt or forged header
 - File size and whether there's data appended after the last section (an "overlay" -- common in droppers)
 
 **From the section table:**
 - Name, virtual size, raw size, and Shannon entropy for each section
 - Read/Write/Execute permissions -- an RWX section is a strong indicator of shellcode injection or unpacking
 - High-entropy sections that suggest packed or encrypted content
+- **Runtime W^X bypass detection:** writable (non-executable) sections with high entropy, cross-referenced against `VirtualProtect`/`VirtualProtectEx` imports. This catches the common packer pattern of *allocate RW → write payload → flip to RX at runtime*, which a naive RWX-only header check completely misses.
+- **Low-confidence `.rsrc` annotation:** high entropy in resource sections is usually compressed icons or manifests, not packing. Flagged separately so it carries less weight than a true code-section finding.
 
 **From the Import Address Table:**
 - Every DLL and function the binary imports, categorized by capability:
-  - `INJECTION` -- VirtualAlloc, WriteProcessMemory, CreateRemoteThread, etc.
-  - `ANTI_DEBUG` -- IsDebuggerPresent, CheckRemoteDebuggerPresent, etc.
-  - `DYN_RESOLVE` -- GetProcAddress, LoadLibrary (used by packers to hide their real imports)
-  - `PERSISTENCE` -- registry write APIs, service creation
-  - `NETWORK` -- WinInet, Winsock
-  - `CRYPTO` -- CryptEncrypt, CryptDecrypt, CryptGenKey
+  - `INJECTION` -- VirtualAlloc/Ex, VirtualProtect/Ex, WriteProcessMemory, CreateRemoteThread/Ex, NtMapViewOfSection, NtWriteVirtualMemory, NtAllocateVirtualMemory, QueueUserAPC, SetThreadContext, ResumeThread, and their Zw* equivalents
+  - `ANTI_DEBUG` -- IsDebuggerPresent, CheckRemoteDebuggerPresent, NtQueryInformationProcess, NtSetInformationThread, NtQuerySystemInformation, OutputDebugStringA/W (Zw* equivalents included)
+  - `DYN_RESOLVE` -- GetProcAddress, LoadLibrary variants (used by packers to hide their real imports)
+  - `PERSISTENCE` -- RegSetValueEx, RegCreateKeyEx, CreateService, OpenSCManager, StartService
+  - `NETWORK` -- WinInet, WinHTTP, Winsock, URLDownloadToFile
+  - `CRYPTO` -- CryptEncrypt, CryptDecrypt, CryptGenKey, CryptAcquireContext, CryptCreateHash, CryptHashData, BCryptEncrypt, BCryptDecrypt, BCryptGenRandom
 
 **Security mitigations in the PE header:**
 - ASLR, DEP/NX, CFG -- their absence on a modern binary is itself a finding
@@ -43,7 +48,7 @@ The second component, `ai_analyzer.py`, takes that extracted data and sends it t
 ## The two-step workflow
 
 ```
-pelens.exe suspicious.exe         (1) parse the binary
+pelens suspicious.exe             (1) parse the binary
         |
         v
 pelens_report.json                structured data, no interpretation yet
@@ -61,26 +66,47 @@ You can stop after step one if you just want the raw data. The JSON output is cl
 
 ## Building the parser
 
-**Requirements:** Windows, GCC (MinGW/MSYS2) or MSVC.
+PELens compiles natively on **Linux, macOS, and Windows** with no external dependencies.
+
+### Linux / macOS
+
+```sh
+make
+# or manually:
+gcc -Wall -Wextra -O2 -std=c11 -o pelens pelens.c -lm
+```
+
+### Windows (MinGW / MSYS2)
 
 ```cmd
-# GCC
+make
+# or manually:
 gcc -W -Wall -O2 -municode -o pelens.exe pelens.c -lbcrypt -lm
+```
 
-# MSVC (from a Developer Command Prompt)
+### Windows (MSVC)
+
+```cmd
 cl.exe /W4 /O2 /Fe:pelens.exe pelens.c
 ```
+
+> **How cross-platform works:** `pelens_compat.h` is a thin abstraction layer that provides Win32 type aliases (`DWORD`, `BOOL`, PE structs, etc.) and POSIX-based replacements for `CreateFileW`/`MapViewOfFile` (`mmap`) and BCrypt SHA-256 (a self-contained RFC 6234 implementation). On Windows the real headers are used unchanged.
 
 ---
 
 ## Running the parser
 
-```cmd
+```sh
+# Linux / macOS
+./pelens target.exe
+./pelens target.exe -o report.json
+
+# Windows
 pelens.exe target.exe
 pelens.exe target.exe -o report.json
 ```
 
-Example output against a clean Windows calculator binary:
+Example output:
 
 ```
 =======================================================
@@ -91,6 +117,7 @@ Example output against a clean Windows calculator binary:
 [+] SHA-256                         : 621ba3934afc45c35a4ee16386f4da30119f39fa243e8dc8fef3491a76f829d8
 [+] Architecture                    : AMD64 (PE32+)
 [+] Compile Timestamp               : 2100-05-10 00:49:47 UTC
+    [!] WARNING: Compile timestamp is in the future — likely forged.
 [+] Total Sections                  : 7
 [+] File Size                       : 49152 bytes
 [+] Entry Point RVA                 : 0x00001740 (.text)
@@ -113,6 +140,9 @@ Example output against a clean Windows calculator binary:
     |-- GetCurrentProcessId
     |-- TerminateProcess
     \-- ... and 10 more functions.
+
+[+] Technical Analysis Complete. Output exported to: pelens_report.json
+=======================================================
 ```
 
 ---
@@ -120,17 +150,22 @@ Example output against a clean Windows calculator binary:
 ## Running the AI analyzer
 
 Install dependencies:
-```cmd
+```sh
 pip install requests
 ```
 
-Set your API key as an environment variable. Use `setx` so it persists across terminals:
-```cmd
+Set your API key as an environment variable:
+```sh
+# Linux / macOS
+export GEMINI_API_KEY=your_key_here
+
+# Windows
 setx GEMINI_API_KEY your_key_here
 ```
-Then open a new terminal and run:
 
-```cmd
+Then run:
+
+```sh
 python ai_analyzer.py --model gemini-2.0-flash
 ```
 
@@ -140,7 +175,15 @@ The script reads `pelens_report.json` from the current directory by default and 
 
 The output is a structured markdown document with two parts:
 
-**Part 1 -- Deterministic findings.** These come directly from the parsed data with no LLM involved: RWX sections, high-entropy sections, suspicious API categories present, missing mitigations, entry point anomalies. This section is factual and verifiable.
+**Part 1 -- Deterministic findings.** These come directly from the parsed data with no LLM involved:
+- Runtime W^X bypass suspicion (RW + high entropy + VirtualProtect import)
+- RWX sections
+- High-entropy / packed sections (`.rsrc` annotated as low-confidence)
+- Compile timestamp anomalies (zero / future / pre-1993)
+- Suspicious API categories present
+- Missing mitigations (ASLR, DEP, CFG)
+- Entry point in abnormal section
+- Overlay data
 
 **Part 2 -- AI interpretation.** The LLM explains what the capability profile implies, what combinations of APIs are particularly suspicious together, and what an analyst should focus on in dynamic analysis. Each finding includes a confidence rating (Low / Medium / High). The report ends with an explicit disclaimer that AI output requires verification.
 
@@ -152,7 +195,7 @@ The script auto-detects which provider to use based on which environment variabl
 
 You can also specify explicitly:
 
-```cmd
+```sh
 python ai_analyzer.py --provider openai     --model gpt-4o
 python ai_analyzer.py --provider gemini     --model gemini-2.0-flash
 python ai_analyzer.py --provider anthropic  --model claude-3-5-sonnet-20241022
@@ -162,12 +205,12 @@ python ai_analyzer.py --provider openrouter --model meta-llama/llama-3.1-8b-inst
 ```
 
 For a Turkish report:
-```cmd
+```sh
 python ai_analyzer.py --model gemini-2.0-flash --lang tr
 ```
 
 For a custom self-hosted endpoint (vLLM, LM Studio, etc.):
-```cmd
+```sh
 python ai_analyzer.py --base-url http://localhost:8000/v1 --model my-local-model
 ```
 
@@ -193,9 +236,7 @@ When using a cloud provider, the target file's basename, section names, and impo
 
 **Static analysis only.** This tool reads the PE structure -- it does not run, emulate, or unpack the binary. If the sample is packed (UPX, custom packer), you will see the packer's import table, not the payload's. Use the output as a starting point, not a final answer.
 
-**Windows only.** The parser uses the Windows file mapping API and the Windows CNG library for hashing. A portable version is not currently planned.
-
-**The packing heuristic has false positives.** `.rsrc` sections containing compressed icons or manifests can trigger the high-entropy flag. Treat it as a prompt to look closer, not a verdict.
+**The packing heuristic has false positives.** `.rsrc` sections containing compressed icons or manifests can trigger the high-entropy flag. PELens annotates these as low-confidence and `ai_analyzer.py` weighs them accordingly, but they are still reported so corroborating evidence can be evaluated in context.
 
 **AI output is not authoritative.** The report is a triage aid. Do not block, quarantine, or attribute based solely on what the model says.
 
