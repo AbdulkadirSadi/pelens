@@ -1,14 +1,14 @@
+#ifdef _WIN32
 #define _CRT_SECURE_NO_WARNINGS
-#include <windows.h>
+#endif
+
+#include "pelens_compat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
 #include <time.h>
 #include <string.h>
 #include <ctype.h>
-#include <bcrypt.h>
-
-#pragma comment(lib, "bcrypt.lib")
 
 /* ========================================================================= */
 /* MACROS & BOUNDS CHECKING                                                  */
@@ -266,6 +266,7 @@ void CleanDllName(const char* dllName, char* outName, size_t outSize) {
 /* ========================================================================= */
 
 BOOL ComputeSHA256(const BYTE* data, DWORD size, char outHex[65]) {
+#ifdef _WIN32
     BCRYPT_ALG_HANDLE hAlg = NULL;
     BCRYPT_HASH_HANDLE hHash = NULL;
     NTSTATUS status;
@@ -299,6 +300,9 @@ BOOL ComputeSHA256(const BYTE* data, DWORD size, char outHex[65]) {
     }
     outHex[64] = '\0';
     return TRUE;
+#else
+    return pelens_sha256(data, size, outHex);
+#endif
 }
 
 /* ========================================================================= */
@@ -369,7 +373,7 @@ void GetTimeStampStringUTC(DWORD timeStamp, char* outBuffer, size_t bufSize) {
     if (gmtime_s(&timeInfo, &rawTime) == 0) {
         strftime(outBuffer, bufSize, "%Y-%m-%d %H:%M:%S UTC", &timeInfo);
     } else {
-        snprintf(outBuffer, bufSize, "0x%08lX UTC", timeStamp);
+        snprintf(outBuffer, bufSize, "0x%08X UTC", timeStamp);
     }
 }
 
@@ -612,50 +616,57 @@ typedef struct {
 /* MAIN ENTRY POINT (wmain)                                                  */
 /* ========================================================================= */
 
-int wmain(int argc, wchar_t* argv[]) {
+int main(int argc, char* argv[]) {
+#ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
+#endif
 
     if (argc < 2) {
-        wprintf(L"Usage: %s <target_pe_file> [-o output.json]\n", argv[0]);
+        fprintf(stderr, "Usage: %s <target_pe_file> [-o output.json]\n", argv[0]);
         return 1;
     }
 
-    const wchar_t* targetPathW = NULL;
-    const wchar_t* outputPathW = L"pelens_report.json";
+    const char* targetPath = NULL;
+    const char* outputPath = "pelens_report.json";
 
     for (int i = 1; i < argc; i++) {
-        if (_wcsicmp(argv[i], L"-o") == 0 && i + 1 < argc) {
-            outputPathW = argv[++i];
-        } else if (targetPathW == NULL && argv[i][0] != L'-') {
-            targetPathW = argv[i];
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            outputPath = argv[++i];
+        } else if (targetPath == NULL && argv[i][0] != '-') {
+            targetPath = argv[i];
         }
     }
 
-    if (!targetPathW) {
-        wprintf(L"[-] ERROR: No target binary file specified.\n");
-        wprintf(L"Usage: %s <target_pe_file> [-o output.json]\n", argv[0]);
+    if (!targetPath) {
+        fprintf(stderr, "[-] ERROR: No target binary file specified.\n");
+        fprintf(stderr, "Usage: %s <target_pe_file> [-o output.json]\n", argv[0]);
         return 1;
     }
 
-    char targetPathUtf8[MAX_PATH * 4] = { 0 };
-    WideCharToMultiByte(CP_UTF8, 0, targetPathW, -1, targetPathUtf8, sizeof(targetPathUtf8), NULL, NULL);
-
     /* Extract basename for privacy */
-    const char* baseName = targetPathUtf8;
-    for (const char* p = targetPathUtf8; *p; p++) {
+    const char* baseName = targetPath;
+    for (const char* p = targetPath; *p; p++) {
         if (*p == '/' || *p == '\\') {
             baseName = p + 1;
         }
     }
 
-    HANDLE hFile = CreateFileW(targetPathW, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+#ifdef _WIN32
+    /* Windows: widen path for CreateFileW */
+    wchar_t targetPathW[MAX_PATH * 4];
+    MultiByteToWideChar(CP_UTF8, 0, targetPath, -1, targetPathW, MAX_PATH * 4);
+
+    HANDLE hFile = CreateFileW(targetPathW, GENERIC_READ, FILE_SHARE_READ, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) {
         printf("[-] ERROR: Failed to open target binary file.\n");
         return 1;
     }
 
     LARGE_INTEGER liSize;
-    if (!GetFileSizeEx(hFile, &liSize) || liSize.QuadPart < (LONGLONG)sizeof(IMAGE_DOS_HEADER) || liSize.HighPart != 0) {
+    if (!GetFileSizeEx(hFile, &liSize) ||
+        liSize.QuadPart < (LONGLONG)sizeof(IMAGE_DOS_HEADER) ||
+        liSize.HighPart != 0) {
         printf("[-] ERROR: Invalid file size or file too small to be a PE binary.\n");
         CloseHandle(hFile);
         return 1;
@@ -664,26 +675,44 @@ int wmain(int argc, wchar_t* argv[]) {
 
     HANDLE hMapping = CreateFileMappingW(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
     if (hMapping == NULL) {
-        printf("[-] ERROR: CreateFileMapping failed (Error %lu).\n", GetLastError());
+        printf("[-] ERROR: CreateFileMapping failed (Error %u).\n", GetLastError());
         CloseHandle(hFile);
         return 1;
     }
 
     LPVOID fileBase = MapViewOfFile(hMapping, FILE_MAP_READ, 0, 0, 0);
     if (fileBase == NULL) {
-        printf("[-] ERROR: MapViewOfFile failed (Error %lu).\n", GetLastError());
+        printf("[-] ERROR: MapViewOfFile failed (Error %u).\n", GetLastError());
         CloseHandle(hMapping);
         CloseHandle(hFile);
         return 1;
     }
+#else
+    /* POSIX: mmap */
+    size_t fileSizeT = 0;
+    int    mapFd     = -1;
+    LPVOID fileBase  = pelens_map_file(targetPath, &fileSizeT, &mapFd);
+    if (!fileBase) {
+        fprintf(stderr, "[-] ERROR: Failed to open/map target binary file: %s\n", targetPath);
+        return 1;
+    }
+    if (fileSizeT < sizeof(IMAGE_DOS_HEADER)) {
+        fprintf(stderr, "[-] ERROR: File too small to be a PE binary.\n");
+        pelens_unmap_file(fileBase, fileSizeT, mapFd);
+        return 1;
+    }
+    DWORD fileSize = (DWORD)fileSizeT;
+#endif
 
     /* Validate DOS header */
     PIMAGE_DOS_HEADER pDosHeader = (PIMAGE_DOS_HEADER)fileBase;
     if (pDosHeader->e_magic != IMAGE_DOS_SIGNATURE) {
         printf("[-] ERROR: Invalid PE format (MZ signature missing).\n");
-        UnmapViewOfFile(fileBase);
-        CloseHandle(hMapping);
-        CloseHandle(hFile);
+#ifdef _WIN32
+        UnmapViewOfFile(fileBase); CloseHandle(hMapping); CloseHandle(hFile);
+#else
+        pelens_unmap_file(fileBase, fileSizeT, mapFd);
+#endif
         return 1;
     }
 
@@ -691,9 +720,11 @@ int wmain(int argc, wchar_t* argv[]) {
     if (pDosHeader->e_lfanew <= (LONG)sizeof(IMAGE_DOS_HEADER) ||
         (DWORD)pDosHeader->e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) > fileSize) {
         printf("[-] ERROR: Corrupt PE header (e_lfanew out of bounds).\n");
-        UnmapViewOfFile(fileBase);
-        CloseHandle(hMapping);
-        CloseHandle(hFile);
+#ifdef _WIN32
+        UnmapViewOfFile(fileBase); CloseHandle(hMapping); CloseHandle(hFile);
+#else
+        pelens_unmap_file(fileBase, fileSizeT, mapFd);
+#endif
         return 1;
     }
 
@@ -701,27 +732,33 @@ int wmain(int argc, wchar_t* argv[]) {
     DWORD ntSignature = *(DWORD*)((BYTE*)fileBase + ntSigOffset);
     if (ntSignature != IMAGE_NT_SIGNATURE) {
         printf("[-] ERROR: Invalid PE format (PE signature missing).\n");
-        UnmapViewOfFile(fileBase);
-        CloseHandle(hMapping);
-        CloseHandle(hFile);
+#ifdef _WIN32
+        UnmapViewOfFile(fileBase); CloseHandle(hMapping); CloseHandle(hFile);
+#else
+        pelens_unmap_file(fileBase, fileSizeT, mapFd);
+#endif
         return 1;
     }
 
     PIMAGE_FILE_HEADER pFileHeader = (PIMAGE_FILE_HEADER)((BYTE*)fileBase + ntSigOffset + 4);
     if (pFileHeader->SizeOfOptionalHeader < sizeof(WORD)) {
         printf("[-] ERROR: Missing or invalid OptionalHeader.\n");
-        UnmapViewOfFile(fileBase);
-        CloseHandle(hMapping);
-        CloseHandle(hFile);
+#ifdef _WIN32
+        UnmapViewOfFile(fileBase); CloseHandle(hMapping); CloseHandle(hFile);
+#else
+        pelens_unmap_file(fileBase, fileSizeT, mapFd);
+#endif
         return 1;
     }
 
     DWORD optHdrOffset = ntSigOffset + 4 + sizeof(IMAGE_FILE_HEADER);
     if (optHdrOffset + pFileHeader->SizeOfOptionalHeader > fileSize) {
         printf("[-] ERROR: OptionalHeader extends beyond file size.\n");
-        UnmapViewOfFile(fileBase);
-        CloseHandle(hMapping);
-        CloseHandle(hFile);
+#ifdef _WIN32
+        UnmapViewOfFile(fileBase); CloseHandle(hMapping); CloseHandle(hFile);
+#else
+        pelens_unmap_file(fileBase, fileSizeT, mapFd);
+#endif
         return 1;
     }
 
@@ -733,9 +770,11 @@ int wmain(int argc, wchar_t* argv[]) {
         is64Bit = FALSE;
     } else {
         printf("[-] ERROR: Unsupported OptionalHeader magic: 0x%04X\n", optMagic);
-        UnmapViewOfFile(fileBase);
-        CloseHandle(hMapping);
-        CloseHandle(hFile);
+#ifdef _WIN32
+        UnmapViewOfFile(fileBase); CloseHandle(hMapping); CloseHandle(hFile);
+#else
+        pelens_unmap_file(fileBase, fileSizeT, mapFd);
+#endif
         return 1;
     }
 
@@ -744,9 +783,11 @@ int wmain(int argc, wchar_t* argv[]) {
     WORD numberOfSections = pFileHeader->NumberOfSections;
     if (sectionHeadersOffset + (DWORD)numberOfSections * sizeof(IMAGE_SECTION_HEADER) > fileSize) {
         printf("[-] ERROR: Section headers extend beyond file size.\n");
-        UnmapViewOfFile(fileBase);
-        CloseHandle(hMapping);
-        CloseHandle(hFile);
+#ifdef _WIN32
+        UnmapViewOfFile(fileBase); CloseHandle(hMapping); CloseHandle(hFile);
+#else
+        pelens_unmap_file(fileBase, fileSizeT, mapFd);
+#endif
         return 1;
     }
     PIMAGE_SECTION_HEADER pSectionHeaders = (PIMAGE_SECTION_HEADER)((BYTE*)fileBase + sectionHeadersOffset);
@@ -851,7 +892,7 @@ int wmain(int argc, wchar_t* argv[]) {
                                 while (INBOUNDS_SPAN(pTh, sizeof(IMAGE_THUNK_DATA64), fileBase, fileSize) && pTh->u1.AddressOfData != 0) {
                                     if (pTh->u1.Ordinal & IMAGE_ORDINAL_FLAG64) {
                                         char pairBuf[300];
-                                        snprintf(pairBuf, sizeof(pairBuf), "%s.ord%lu", cleanDll, (DWORD)(pTh->u1.Ordinal & 0xFFFF));
+                                        snprintf(pairBuf, sizeof(pairBuf), "%s.ord%u", cleanDll, (DWORD)(pTh->u1.Ordinal & 0xFFFF));
                                         ImphashListAdd(&imphashList, pairBuf);
                                     } else {
                                         DWORD fnRva = (DWORD)(pTh->u1.AddressOfData & 0xFFFFFFFF);
@@ -876,7 +917,7 @@ int wmain(int argc, wchar_t* argv[]) {
                                 while (INBOUNDS_SPAN(pTh, sizeof(IMAGE_THUNK_DATA32), fileBase, fileSize) && pTh->u1.AddressOfData != 0) {
                                     if (pTh->u1.Ordinal & IMAGE_ORDINAL_FLAG32) {
                                         char pairBuf[300];
-                                        snprintf(pairBuf, sizeof(pairBuf), "%s.ord%lu", cleanDll, (DWORD)(pTh->u1.Ordinal & 0xFFFF));
+                                        snprintf(pairBuf, sizeof(pairBuf), "%s.ord%u", cleanDll, (DWORD)(pTh->u1.Ordinal & 0xFFFF));
                                         ImphashListAdd(&imphashList, pairBuf);
                                     } else {
                                         DWORD fnRva = pTh->u1.AddressOfData;
@@ -933,7 +974,7 @@ int wmain(int argc, wchar_t* argv[]) {
     ImphashListFree(&imphashList);
 
     /* Open JSON output file */
-    FILE* jsonFile = _wfopen(outputPathW, L"w");
+    FILE* jsonFile = fopen(outputPath, "w");
     if (!jsonFile) {
         printf("[-] WARNING: Could not open JSON report for writing.\n");
     }
@@ -981,8 +1022,8 @@ int wmain(int argc, wchar_t* argv[]) {
         }
     }
     printf("[+] Total Sections                  : %u\n", numberOfSections);
-    printf("[+] File Size                       : %lu bytes\n", fileSize);
-    printf("[+] Entry Point RVA                 : 0x%08lX (%s)\n", entryPointRva, epSectionName);
+    printf("[+] File Size                       : %u bytes\n", fileSize);
+    printf("[+] Entry Point RVA                 : 0x%08X (%s)\n", entryPointRva, epSectionName);
     if (strcmp(epSectionName, ".text") != 0 && strcmp(epSectionName, "NONE") != 0) {
         printf("    [!] WARNING: Entry point is NOT in .text section!\n");
     }
@@ -990,7 +1031,7 @@ int wmain(int argc, wchar_t* argv[]) {
     printf("[+] Security Mitigations           : ASLR: %s | DEP: %s | CFG: %s\n",
         hasAslr ? "YES" : "NO", hasDep ? "YES" : "NO", hasCfg ? "YES" : "NO");
     if (overlayBytes > 0) {
-        printf("[+] Overlay Detected                : %lu bytes at EOF\n", overlayBytes);
+        printf("[+] Overlay Detected                : %u bytes at EOF\n", overlayBytes);
     } else {
         printf("[+] Overlay Detected                : None (0 bytes)\n");
     }
@@ -1004,7 +1045,7 @@ int wmain(int argc, wchar_t* argv[]) {
         fprintf(jsonFile, "  \"tool\": \"pelens\",\n");
         fprintf(jsonFile, "  \"target_file\": \"%s\",\n", escBaseName);
         fprintf(jsonFile, "  \"sha256\": \"%s\",\n", sha256Hex);
-        fprintf(jsonFile, "  \"file_size\": %lu,\n", fileSize);
+        fprintf(jsonFile, "  \"file_size\": %u,\n", fileSize);
         fprintf(jsonFile, "  \"arch\": \"%s\",\n", archStr);
         fprintf(jsonFile, "  \"pe_type\": \"%s\",\n", peTypeStr);
         fprintf(jsonFile, "  \"compile_date\": \"%s\",\n", timeStr);
@@ -1013,9 +1054,9 @@ int wmain(int argc, wchar_t* argv[]) {
         } else {
             fprintf(jsonFile, "  \"timestamp_anomaly\": null,\n");
         }
-        fprintf(jsonFile, "  \"entry_point_rva\": %lu,\n", entryPointRva);
+        fprintf(jsonFile, "  \"entry_point_rva\": %u,\n", entryPointRva);
         fprintf(jsonFile, "  \"entry_point_section\": \"%s\",\n", epSectionName);
-        fprintf(jsonFile, "  \"overlay_bytes\": %lu,\n", overlayBytes);
+        fprintf(jsonFile, "  \"overlay_bytes\": %u,\n", overlayBytes);
         fprintf(jsonFile, "  \"dll_characteristics\": {\n");
         fprintf(jsonFile, "    \"aslr\": %s,\n", hasAslr ? "true" : "false");
         fprintf(jsonFile, "    \"dep\": %s,\n", hasDep ? "true" : "false");
@@ -1080,7 +1121,7 @@ int wmain(int argc, wchar_t* argv[]) {
         else if (isPacked) strcpy(flagsStr, "[!] SUSP ENTROPY");
         if (isRwEvasionSuspect) strcat(flagsStr, " [!] RW+VP");
 
-        printf("| %-8s | %-10lu | %-10lu | %-8.4f | %s%s%s    | %-16s |\n",
+        printf("| %-8s | %-10u | %-10u | %-8.4f | %s%s%s    | %-16s |\n",
             sectionName, virtualSize, rawSize, entropy,
             isRead ? "R" : "-", isWrite ? "W" : "-", isExecute ? "X" : "-", flagsStr);
 
@@ -1100,8 +1141,8 @@ int wmain(int argc, wchar_t* argv[]) {
             JsonEscape(sectionName, escSecName, sizeof(escSecName));
             fprintf(jsonFile, "    {\n");
             fprintf(jsonFile, "      \"name\": \"%s\",\n", escSecName);
-            fprintf(jsonFile, "      \"virtual_size\": %lu,\n", virtualSize);
-            fprintf(jsonFile, "      \"raw_size\": %lu,\n", rawSize);
+            fprintf(jsonFile, "      \"virtual_size\": %u,\n", virtualSize);
+            fprintf(jsonFile, "      \"raw_size\": %u,\n", rawSize);
             fprintf(jsonFile, "      \"entropy\": %.4f,\n", entropy);
             fprintf(jsonFile, "      \"permissions\": \"%s%s%s\",\n", isRead ? "R" : "-", isWrite ? "W" : "-", isExecute ? "X" : "-");
             fprintf(jsonFile, "      \"is_rwx\": %s,\n", isRWX ? "true" : "false");
@@ -1212,7 +1253,7 @@ int wmain(int argc, wchar_t* argv[]) {
                     }
                 }
 
-                printf("\n[+] DLL: %s (Ordinals: %lu)\n", dllName, ordinalCount);
+                printf("\n[+] DLL: %s (Ordinals: %u)\n", dllName, ordinalCount);
                 for (size_t f = 0; f < funcCount && f < 5; f++) {
                     if (funcList[f].category) {
                         printf("    |-- %-30s [%s]\n", funcList[f].name, funcList[f].category);
@@ -1221,7 +1262,7 @@ int wmain(int argc, wchar_t* argv[]) {
                     }
                 }
                 if (funcCount > 5) {
-                    printf("    \\-- ... and %llu more functions.\n", (unsigned long long)(funcCount - 5));
+                    printf("    \\-- ... and %zu more functions.\n", (size_t)(funcCount - 5));
                 }
 
                 if (jsonFile) {
@@ -1230,7 +1271,7 @@ int wmain(int argc, wchar_t* argv[]) {
                     fprintf(jsonFile, "%s    {\n", firstDll ? "" : ",\n");
                     firstDll = FALSE;
                     fprintf(jsonFile, "      \"dll\": \"%s\",\n", escDll);
-                    fprintf(jsonFile, "      \"ordinal_count\": %lu,\n", ordinalCount);
+                    fprintf(jsonFile, "      \"ordinal_count\": %u,\n", ordinalCount);
                     fprintf(jsonFile, "      \"functions\": [\n");
                     for (size_t f = 0; f < funcCount; f++) {
                         char escFuncName[512];
@@ -1257,14 +1298,16 @@ int wmain(int argc, wchar_t* argv[]) {
     if (jsonFile) {
         fprintf(jsonFile, "\n  ]\n}\n");
         fclose(jsonFile);
-        char outUtf8[MAX_PATH * 4] = { 0 };
-        WideCharToMultiByte(CP_UTF8, 0, outputPathW, -1, outUtf8, sizeof(outUtf8), NULL, NULL);
-        printf("\n[+] Technical Analysis Complete. Output exported to: %s\n", outUtf8);
+        printf("\n[+] Technical Analysis Complete. Output exported to: %s\n", outputPath);
     }
 
+#ifdef _WIN32
     UnmapViewOfFile(fileBase);
     CloseHandle(hMapping);
     CloseHandle(hFile);
+#else
+    pelens_unmap_file(fileBase, fileSizeT, mapFd);
+#endif
 
     printf("=======================================================\n");
     return 0;
