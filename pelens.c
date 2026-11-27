@@ -701,6 +701,16 @@ int main(int argc, char* argv[]) {
         pelens_unmap_file(fileBase, fileSizeT, mapFd);
         return 1;
     }
+    /* Windows tarafı liSize.HighPart != 0 ile >4GB dosyaları reddediyordu;
+       POSIX tarafında bu kontrol yoktu. fileSizeT (size_t, 64-bit) DWORD'a
+       (32-bit) daraltılırken sessizce taşarsa, geri kalan tüm INBOUNDS
+       kontrolleri yanlış (sarmalanmış) bir fileSize üzerinden çalışır —
+       yani sınır-dışı okuma riskini getirir. */
+    if (fileSizeT > 0xFFFFFFFFULL) {
+        fprintf(stderr, "[-] ERROR: File exceeds 4GB — not a valid PE image.\n");
+        pelens_unmap_file(fileBase, fileSizeT, mapFd);
+        return 1;
+    }
     DWORD fileSize = (DWORD)fileSizeT;
 #endif
 
